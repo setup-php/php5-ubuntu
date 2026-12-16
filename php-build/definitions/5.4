@@ -1,0 +1,6 @@
+patch_file "php-5.4.45-extension_api.patch"
+
+. /scripts/backports/source.sh
+install_package_from_backports
+install_xdebug "2.3.3"
+enable_builtin_opcache
