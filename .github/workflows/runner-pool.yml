@@ -1,0 +1,127 @@
+name: Ephemeral runner pool
+run-name: Runner pool ${{ inputs.pool || inputs.operation || 'validation' }}
+on:
+  push:
+    branches: [feature/ephemeral-runner-pool]
+    paths: [.github/workflows/runner-pool.yml, '.github/pool/**']
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Validate access, supply a parent, or serve a prepared batch
+        type: choice
+        options: [check, supply, serve]
+        default: check
+        required: true
+      parent:
+        type: string
+      attempt:
+        type: string
+      pool:
+        type: string
+      label:
+        type: string
+      image:
+        type: string
+      count:
+        type: string
+permissions:
+  contents: read
+jobs:
+  validate:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/pool
+  supply:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/feature/ephemeral-runner-pool' &&
+      github.repository == 'setup-php/php5-ubuntu' &&
+      (inputs.operation == 'supply' || inputs.operation == 'check')
+    runs-on: ubuntu-24.04
+    environment: release-pool-controller
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/pool
+      - name: Check controller dependencies
+        run: |
+          if ! python3 -c 'import ctypes; ctypes.CDLL("libsodium.so.23")'; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get install -y libsodium23
+          fi
+      - name: Manage disposable hosts
+        env:
+          RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          RELEASE_APP_INSTALLATIONS: ${{ secrets.RELEASE_APP_INSTALLATIONS }}
+          RELEASE_FALLBACK_PAT: ${{ secrets.RELEASE_FALLBACK_PAT }}
+          PARENT: ${{ inputs.parent }}
+          ATTEMPT: ${{ inputs.attempt }}
+          OPERATION: ${{ inputs.operation }}
+        run: python3 .github/pool/controller.py "$OPERATION"
+  prepare:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'serve' &&
+      github.ref == 'refs/heads/feature/ephemeral-runner-pool' && github.repository == 'setup-php/php5-ubuntu'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.hosts.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/pool
+      - id: hosts
+        env:
+          POOL: ${{ inputs.pool }}
+          LABEL: ${{ inputs.label }}
+          IMAGE: ${{ inputs.image }}
+          COUNT: ${{ inputs.count }}
+        run: python3 .github/pool/profiles.py
+  worker:
+    needs: prepare
+    if: inputs.operation == 'serve' && startsWith(inputs.pool, 'runner-pool-')
+    name: Runner ${{ matrix.arch }}-${{ matrix.slot }}
+    runs-on: ${{ matrix.os }}
+    environment: ${{ inputs.pool }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/pool
+      - name: Prepare Linux services
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash .github/pool/ubuntu-mirrors.sh
+          bash .github/pool/prepare-linux-runner.sh
+      - name: Check Windows dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = Get-ChildItem 'C:\Program Files\PostgreSQL\*\bin\psql.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$tools -or !(Test-Path (Join-Path $tools.DirectoryName 'createdb.exe'))) { throw 'Missing PostgreSQL tools' }
+          "PGBIN=$($tools.DirectoryName)" >> $env:GITHUB_ENV
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Warm the Intel GNU tar cache
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        continue-on-error: true
+        run: python .github/pool/cache_gnu_tar.py
+      - name: Serve one isolated job
+        env:
+          RUNNER_JIT_CONFIG: ${{ secrets[matrix.secret] }}
+          POOL_ARCH: ${{ matrix.arch }}
+          POOL_SLOT: ${{ matrix.slot }}
+          POOL_PLATFORM: ${{ matrix.platform }}
+          POOL_ACCEPT_SECONDS: '180'
+        run: python .github/pool/worker.py serve
